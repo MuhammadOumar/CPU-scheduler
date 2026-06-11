@@ -33,62 +33,8 @@ void printResults(const vector<Process>& processes, const string& algoName) {
     }
 }
 
-int main() {
-    // Create a real dummy file for disk I/O
-    system("echo 'Hello from real file' > /Users/muhammadoumar/dummy.txt");
-
-    // Process 0: CPU 5, DISK read, CPU 3
-    vector<Burst> bursts0 = {
-        {true, 5, IOType::NONE, ""},
-        {false, 0, IOType::DISK, "/Users/muhammadoumar/dummy.txt"},
-        {true, 3, IOType::NONE, ""}
-    };
-
-    // Process 1: CPU 4, DISK read (instead of NETWORK), CPU 2,
-    //           short CPU (instead of TERMINAL), CPU 1
-    vector<Burst> bursts1 = {
-        {true, 4, IOType::NONE, ""},
-        {false, 0, IOType::DISK, "/Users/muhammadoumar/dummy.txt"},  // real disk I/O
-        {true, 2, IOType::NONE, ""},
-        {true, 1, IOType::NONE, ""},   // short CPU burst instead of terminal I/O
-        {true, 1, IOType::NONE, ""}
-    };
-
-    // Process 2: pure CPU (no I/O)
-    vector<Burst> bursts2 = {
-        {true, 2, IOType::NONE, ""}
-    };
-
-    // Process 3: CPU 8, DISK read, CPU 2, DISK read (instead of NETWORK), CPU 1
-    vector<Burst> bursts3 = {
-        {true, 8, IOType::NONE, ""},
-        {false, 0, IOType::DISK, "/Users/muhammadoumar/dummy.txt"},
-        {true, 2, IOType::NONE, ""},
-        {false, 0, IOType::DISK, "/Users/muhammadoumar/dummy.txt"},  // real disk I/O
-        {true, 1, IOType::NONE, ""}
-    };
-
-    // Process 4: CPU 3, short CPU (instead of TERMINAL), CPU 4
-    vector<Burst> bursts4 = {
-        {true, 3, IOType::NONE, ""},
-        {true, 1, IOType::NONE, ""},   // short CPU burst instead of terminal I/O
-        {true, 4, IOType::NONE, ""}
-    };
-
-    vector<Process> processes_fcfs;
-    processes_fcfs.push_back(Process(0, 0, bursts0));
-    processes_fcfs.push_back(Process(1, 1, bursts1));
-    processes_fcfs.push_back(Process(2, 2, bursts2));
-    processes_fcfs.push_back(Process(3, 3, bursts3));
-    processes_fcfs.push_back(Process(4, 5, bursts4));
-
-    vector<Process> processes_sjf = processes_fcfs;
-
-    Scheduler::fcfs(processes_fcfs);
-    printResults(processes_fcfs, "FCFS");
-
-    // Reset for SJF
-    for (auto& p : processes_sjf) {
+void resetProcesses(vector<Process>& processes) {
+    for (auto& p : processes) {
         p.state = ProcState::READY;
         p.current_burst_index = 0;
         p.remaining_time = p.bursts.empty() ? 0 : p.bursts[0].duration;
@@ -98,8 +44,80 @@ int main() {
         p.last_start_time = -1;
         p.blocked_fd = -1;
     }
-    Scheduler::sjf(processes_sjf);
-    printResults(processes_sjf, "SJF (non-preemptive)");
+}
+
+int main() {
+    system("echo 'Hello from real file' > /Users/muhammadoumar/dummy.txt");
+
+    // Small CPU bursts (duration 1 or 2) for fast simulation
+    vector<Burst> bursts0 = {
+        {true, 1, IOType::NONE, ""},
+        {false, 0, IOType::DISK, "/Users/muhammadoumar/dummy.txt"},
+        {true, 1, IOType::NONE, ""}
+    };
+    vector<Burst> bursts1 = {
+        {true, 1, IOType::NONE, ""},
+        {false, 0, IOType::DISK, "/Users/muhammadoumar/dummy.txt"},
+        {true, 1, IOType::NONE, ""},
+        {true, 1, IOType::NONE, ""}
+    };
+    vector<Burst> bursts2 = {
+        {true, 2, IOType::NONE, ""}
+    };
+    vector<Burst> bursts3 = {
+        {true, 2, IOType::NONE, ""},
+        {false, 0, IOType::DISK, "/Users/muhammadoumar/dummy.txt"},
+        {true, 1, IOType::NONE, ""},
+        {false, 0, IOType::DISK, "/Users/muhammadoumar/dummy.txt"},
+        {true, 1, IOType::NONE, ""}
+    };
+    vector<Burst> bursts4 = {
+        {true, 1, IOType::NONE, ""},
+        {true, 1, IOType::NONE, ""},
+        {true, 1, IOType::NONE, ""}
+    };
+
+    vector<Process> base;
+    base.emplace_back(0, 0, bursts0, 2);
+    base.emplace_back(1, 1, bursts1, 3);
+    base.emplace_back(2, 2, bursts2, 1);
+    base.emplace_back(3, 3, bursts3, 4);
+    base.emplace_back(4, 5, bursts4, 2);
+
+    // FCFS
+    vector<Process> p_fcfs = base;
+    Scheduler::fcfs(p_fcfs);
+    printResults(p_fcfs, "FCFS");
+
+    // SJF
+    vector<Process> p_sjf = base;
+    resetProcesses(p_sjf);
+    Scheduler::sjf(p_sjf);
+    printResults(p_sjf, "SJF");
+
+    // SRTF
+    vector<Process> p_srtf = base;
+    resetProcesses(p_srtf);
+    Scheduler::srtf(p_srtf);
+    printResults(p_srtf, "SRTF");
+
+    // Priority Preemptive
+    vector<Process> p_prio = base;
+    resetProcesses(p_prio);
+    Scheduler::priority_preemptive(p_prio);
+    printResults(p_prio, "Priority Preemptive");
+
+    // Round Robin (quantum = 2)
+    vector<Process> p_rr = base;
+    resetProcesses(p_rr);
+    Scheduler::round_robin(p_rr, 2);
+    printResults(p_rr, "Round Robin (q=2)");
+
+    // Multilevel Queue (RR q=2 for Q0, FCFS for Q1)
+    vector<Process> p_mlq = base;
+    resetProcesses(p_mlq);
+    Scheduler::multilevel_queue(p_mlq, 2);
+    printResults(p_mlq, "Multilevel Queue (RR+CFS)");
 
     return 0;
 }

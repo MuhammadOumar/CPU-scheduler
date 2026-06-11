@@ -14,25 +14,23 @@
 using namespace std;
 
 static int current_time = 0;
+static const int LOOP_FACTOR = 100;   // 1 unit = 100 iterations (very fast)
 
 // ------------------------------------------------------------------
-// Real I/O operations – only DISK is fully implemented (blocking, reliable)
-// NETWORK and TERMINAL are commented out to avoid hangs.
+// Real I/O (blocking disk read)
 // ------------------------------------------------------------------
-static bool perform_io(Process* p) {
+static bool perform_disk_io(Process* p) {
     Burst& b = p->bursts[p->current_burst_index];
     if (b.io_type == IOType::DISK) {
-        // Simple blocking file read – works immediately for a small file.
         FILE* f = fopen(b.io_param.c_str(), "r");
         if (!f) {
             perror("fopen");
-            return true;   // treat error as completion
+            return true;
         }
         char buf[256];
         char* ret = fgets(buf, sizeof(buf), f);
         fclose(f);
         if (ret) {
-            // Remove trailing newline
             buf[strcspn(buf, "\n")] = '\0';
             printf("[TIME %d] Process %d read from '%s': %s\n", current_time, p->pid,
                    b.io_param.c_str(), buf);
@@ -42,242 +40,605 @@ static bool perform_io(Process* p) {
         }
         return true;
     }
-    // ------------------------------------------------------------------
-    // NETWORK and TERMINAL I/O are disabled (commented) because they
-    // would block indefinitely without external services.
-    // If you need them, you must implement a UDP echo server (nc -ul 12345)
-    // and provide terminal input. They are left here as a placeholder.
-    // ------------------------------------------------------------------
-    /*
-    else if (b.io_type == IOType::NETWORK) {
-        static int sock = -1;
-        if (sock == -1) {
-            sock = socket(AF_INET, SOCK_DGRAM, 0);
-            // set_nonblocking(sock);
-        }
-        // ... network code (would need a reply)
-        // For now, we treat it as a short CPU burst to avoid hang.
-        return true;
-    }
-    else if (b.io_type == IOType::TERMINAL) {
-        printf("[TIME %d] Process %d: %s", current_time, p->pid, b.io_param.c_str());
-        fflush(stdout);
-        // ... terminal input (would block)
-        // For now, we treat it as a short CPU burst.
-        return true;
-    }
-    */
-    // If no I/O type (or NONE), treat as immediate completion.
     return true;
 }
 
 // ------------------------------------------------------------------
-// Simulated CPU burst – units = millions of iterations
+// Simulated CPU work
 // ------------------------------------------------------------------
 static void do_cpu_work(Process* p, int units) {
     volatile long x = 0;
-    for (long i = 0; i < units * 1000000L; ++i) x += i;
-    p->remaining_time = 0;
+    for (long i = 0; i < units * LOOP_FACTOR; ++i) x += i;
+    p->remaining_time -= units;
     current_time += units;
 }
 
 // ------------------------------------------------------------------
-// Step a process – returns true if process still exists (not finished)
-// Handles consecutive CPU bursts and I/O bursts correctly.
+// Finish a CPU burst and move to next (or finish)
 // ------------------------------------------------------------------
-static bool step_process(Process* p) {
-    if (p->state == ProcState::FINISHED) return false;
-
-    // CPU burst
+static bool finish_cpu_burst(Process* p) {
+    p->current_burst_index++;
+    if (p->current_burst_index >= (int)p->bursts.size()) {
+        p->state = ProcState::FINISHED;
+        p->completion_time = current_time;
+        printf("[TIME %d] Process %d FINISHED.\n", current_time, p->pid);
+        return false;
+    }
     if (p->current_burst_is_cpu()) {
-        int units = p->remaining_time;
-        do_cpu_work(p, units);
-        p->current_burst_index++;
-
-        if (p->current_burst_index >= (int)p->bursts.size()) {
-            p->state = ProcState::FINISHED;
-            p->completion_time = current_time;
-            printf("[TIME %d] Process %d FINISHED.\n", current_time, p->pid);
-            return false;
-        }
-
-        // Decide next state based on next burst type
-        if (p->current_burst_is_cpu()) {
-            p->state = ProcState::READY;      // consecutive CPU
-        } else {
-            p->state = ProcState::BLOCKED_IO; // next is I/O
-        }
-        return true;
-    }
-    // I/O burst
-    else {
-        bool completed = perform_io(p);
-        if (completed) {
-            p->current_burst_index++;
-            if (p->current_burst_index >= (int)p->bursts.size()) {
-                p->state = ProcState::FINISHED;
-                p->completion_time = current_time;
-                printf("[TIME %d] Process %d FINISHED.\n", current_time, p->pid);
-                return false;
-            }
-            // After I/O, next burst type
-            if (p->current_burst_is_cpu()) {
-                p->state = ProcState::READY;
-            } else {
-                p->state = ProcState::BLOCKED_IO; // consecutive I/O (unlikely)
-            }
-            return true;
-        } else {
-            // I/O would block – this should not happen with our blocking DISK I/O
-            p->state = ProcState::BLOCKED_IO;
-            return true;
-        }
-    }
-}
-
-// ------------------------------------------------------------------
-// Helper: add newly arrived processes to ready queue (Queue version)
-// ------------------------------------------------------------------
-static void add_arrivals(std::vector<Process>& processes, int& idx, Queue& ready, int time) {
-    while (idx < (int)processes.size() && processes[idx].arrival_time <= time) {
-        Process* p = &processes[idx];
+        p->remaining_time = p->bursts[p->current_burst_index].duration;
         p->state = ProcState::READY;
-        p->last_start_time = time;
-        ready.enqueue(p);
-        idx++;
+    } else {
+        p->state = ProcState::BLOCKED_IO;
     }
+    return true;
 }
 
 // ------------------------------------------------------------------
-// Wait for I/O – but with our blocking DISK I/O, this is never needed.
-// Kept for compatibility but will not be called because no I/O blocks.
+// Perform I/O and move to next (or finish)
 // ------------------------------------------------------------------
-static void wait_for_io(std::vector<Process*>& blocked_procs, Queue& readyQueue, int) {
-    // No blocking I/O in this implementation, so just move all blocked processes back.
-    for (Process* p : blocked_procs) {
+static bool complete_io_burst(Process* p) {
+    perform_disk_io(p);
+    p->current_burst_index++;
+    if (p->current_burst_index >= (int)p->bursts.size()) {
+        p->state = ProcState::FINISHED;
+        p->completion_time = current_time;
+        printf("[TIME %d] Process %d FINISHED.\n", current_time, p->pid);
+        return false;
+    }
+    if (p->current_burst_is_cpu()) {
+        p->remaining_time = p->bursts[p->current_burst_index].duration;
         p->state = ProcState::READY;
-        readyQueue.enqueue(p);
+    } else {
+        p->state = ProcState::BLOCKED_IO;
     }
-    blocked_procs.clear();
-}
-
-// Overload for PriorityQueue (SJF)
-static void wait_for_io(std::vector<Process*>& blocked_procs, PriorityQueue& readyQueue, int) {
-    for (Process* p : blocked_procs) {
-        p->state = ProcState::READY;
-        readyQueue.insert(p);
-    }
-    blocked_procs.clear();
+    return true;
 }
 
 // ------------------------------------------------------------------
-// FCFS Scheduler
+// FCFS (non‑preemptive)
 // ------------------------------------------------------------------
-void Scheduler::fcfs(std::vector<Process>& processes) {
+void Scheduler::fcfs(vector<Process>& processes) {
+    printf("=== FCFS START ===\n");
     current_time = 0;
     int idx = 0;
-    Queue readyQueue;
-    std::vector<Process*> blocked_procs;
-    Process* current = nullptr;
+    Queue ready;
+    vector<Process*> blocked;
+    Process* cur = nullptr;
 
-    add_arrivals(processes, idx, readyQueue, current_time);
-
-    while (idx < (int)processes.size() || !readyQueue.isEmpty() || !blocked_procs.empty() || current != nullptr) {
-        // Pick new process if none running
-        if (current == nullptr && !readyQueue.isEmpty()) {
-            current = readyQueue.dequeue();
-            if (current->first_response_time == -1)
-                current->first_response_time = current_time;
-            if (current->last_start_time != -1) {
-                current->total_waiting_time += current_time - current->last_start_time;
-                current->last_start_time = -1;
-            }
-            current->state = ProcState::RUNNING;
-        }
-
-        // Advance the current process
-        if (current != nullptr) {
-            bool still_alive = step_process(current);
-            if (!still_alive) {
-                current = nullptr;
-            } else if (current->state == ProcState::BLOCKED_IO) {
-                blocked_procs.push_back(current);
-                current = nullptr;
-            } else if (current->state == ProcState::READY) {
-                // Process still has CPU burst – re‑enqueue
-                current->last_start_time = current_time;
-                readyQueue.enqueue(current);
-                current = nullptr;
-            }
-        }
-
-        // If nothing ready and there are blocked processes, unblock them (no real wait)
-        if (current == nullptr && readyQueue.isEmpty() && !blocked_procs.empty()) {
-            wait_for_io(blocked_procs, readyQueue, 0);
-            continue;
-        }
-
-        // Add new arrivals
-        add_arrivals(processes, idx, readyQueue, current_time);
-    }
-}
-
-// ------------------------------------------------------------------
-// SJF Scheduler (non‑preemptive)
-// ------------------------------------------------------------------
-void Scheduler::sjf(std::vector<Process>& processes) {
-    current_time = 0;
-    int idx = 0;
-    PriorityQueue readyQueue;
-    std::vector<Process*> blocked_procs;
-    Process* current = nullptr;
-
-    auto add_arrivals_sjf = [&]() {
+    auto add_arrivals = [&]() {
         while (idx < (int)processes.size() && processes[idx].arrival_time <= current_time) {
             Process* p = &processes[idx];
             p->state = ProcState::READY;
             p->last_start_time = current_time;
-            // Insert only if it has a CPU burst (otherwise it would be I/O, but at arrival it must be CPU)
-            if (p->current_burst_is_cpu()) {
-                readyQueue.insert(p);
-            }
+            ready.enqueue(p);
             idx++;
         }
     };
-    add_arrivals_sjf();
+    add_arrivals();
 
-    while (idx < (int)processes.size() || !readyQueue.isEmpty() || !blocked_procs.empty() || current != nullptr) {
-        if (current == nullptr && !readyQueue.isEmpty()) {
-            current = readyQueue.extractMin();
-            if (current->first_response_time == -1)
-                current->first_response_time = current_time;
-            if (current->last_start_time != -1) {
-                current->total_waiting_time += current_time - current->last_start_time;
-                current->last_start_time = -1;
+    while (idx < (int)processes.size() || !ready.isEmpty() || !blocked.empty() || cur) {
+        if (!cur && !ready.isEmpty()) {
+            cur = ready.dequeue();
+            if (cur->first_response_time == -1)
+                cur->first_response_time = current_time;
+            if (cur->last_start_time != -1) {
+                cur->total_waiting_time += current_time - cur->last_start_time;
+                cur->last_start_time = -1;
             }
-            current->state = ProcState::RUNNING;
+            cur->state = ProcState::RUNNING;
         }
 
-        if (current != nullptr) {
-            bool still_alive = step_process(current);
-            if (!still_alive) {
-                current = nullptr;
-            } else if (current->state == ProcState::BLOCKED_IO) {
-                blocked_procs.push_back(current);
-                current = nullptr;
-            } else if (current->state == ProcState::READY) {
-                current->last_start_time = current_time;
-                readyQueue.insert(current);
-                current = nullptr;
+        if (cur) {
+            if (cur->current_burst_is_cpu()) {
+                do_cpu_work(cur, cur->remaining_time);
+                bool alive = finish_cpu_burst(cur);
+                if (!alive) cur = nullptr;
+                else if (cur->state == ProcState::READY) {
+                    cur->last_start_time = current_time;
+                    ready.enqueue(cur);
+                    cur = nullptr;
+                } else {
+                    blocked.push_back(cur);
+                    cur = nullptr;
+                }
+            } else {
+                bool alive = complete_io_burst(cur);
+                if (!alive) cur = nullptr;
+                else if (cur->state == ProcState::READY) {
+                    cur->last_start_time = current_time;
+                    ready.enqueue(cur);
+                    cur = nullptr;
+                } else {
+                    blocked.push_back(cur);
+                    cur = nullptr;
+                }
+            }
+        } else {
+            if (!blocked.empty()) {
+                for (Process* p : blocked) {
+                    p->state = ProcState::READY;
+                    ready.enqueue(p);
+                }
+                blocked.clear();
+            } else if (idx < (int)processes.size()) {
+                current_time = processes[idx].arrival_time;
+                add_arrivals();
+            } else break;
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// SJF (non‑preemptive)
+// ------------------------------------------------------------------
+void Scheduler::sjf(vector<Process>& processes) {
+    printf("=== SJF START ===\n");
+    current_time = 0;
+    int idx = 0;
+    PriorityQueue ready;
+    vector<Process*> blocked;
+    Process* cur = nullptr;
+
+    auto add_arrivals = [&]() {
+        while (idx < (int)processes.size() && processes[idx].arrival_time <= current_time) {
+            Process* p = &processes[idx];
+            p->state = ProcState::READY;
+            p->last_start_time = current_time;
+            ready.insert(p);
+            idx++;
+        }
+    };
+    add_arrivals();
+
+    while (idx < (int)processes.size() || !ready.isEmpty() || !blocked.empty() || cur) {
+        if (!cur && !ready.isEmpty()) {
+            cur = ready.extractMin();
+            if (cur->first_response_time == -1)
+                cur->first_response_time = current_time;
+            if (cur->last_start_time != -1) {
+                cur->total_waiting_time += current_time - cur->last_start_time;
+                cur->last_start_time = -1;
+            }
+            cur->state = ProcState::RUNNING;
+        }
+
+        if (cur) {
+            if (cur->current_burst_is_cpu()) {
+                do_cpu_work(cur, cur->remaining_time);
+                bool alive = finish_cpu_burst(cur);
+                if (!alive) cur = nullptr;
+                else if (cur->state == ProcState::READY) {
+                    cur->last_start_time = current_time;
+                    ready.insert(cur);
+                    cur = nullptr;
+                } else {
+                    blocked.push_back(cur);
+                    cur = nullptr;
+                }
+            } else {
+                bool alive = complete_io_burst(cur);
+                if (!alive) cur = nullptr;
+                else if (cur->state == ProcState::READY) {
+                    cur->last_start_time = current_time;
+                    ready.insert(cur);
+                    cur = nullptr;
+                } else {
+                    blocked.push_back(cur);
+                    cur = nullptr;
+                }
+            }
+        } else {
+            if (!blocked.empty()) {
+                for (Process* p : blocked) {
+                    p->state = ProcState::READY;
+                    ready.insert(p);
+                }
+                blocked.clear();
+            } else if (idx < (int)processes.size()) {
+                current_time = processes[idx].arrival_time;
+                add_arrivals();
+            } else break;
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// SRTF (preemptive)
+// ------------------------------------------------------------------
+void Scheduler::srtf(vector<Process>& processes) {
+    printf("=== SRTF START ===\n");
+    current_time = 0;
+    int idx = 0;
+    PriorityQueue ready;
+    vector<Process*> blocked;
+    Process* cur = nullptr;
+
+    auto add_arrivals = [&]() {
+        while (idx < (int)processes.size() && processes[idx].arrival_time <= current_time) {
+            Process* p = &processes[idx];
+            p->state = ProcState::READY;
+            p->last_start_time = current_time;
+            ready.insert(p);
+            idx++;
+        }
+    };
+    add_arrivals();
+
+    while (idx < (int)processes.size() || !ready.isEmpty() || !blocked.empty() || cur) {
+        if (cur && cur->current_burst_is_cpu() && !ready.isEmpty()) {
+            Process* top = ready.peekMin();
+            if (top->remaining_time < cur->remaining_time) {
+                cur->state = ProcState::READY;
+                ready.insert(cur);
+                cur = nullptr;
             }
         }
 
-        if (current == nullptr && readyQueue.isEmpty() && !blocked_procs.empty()) {
-            wait_for_io(blocked_procs, readyQueue, 0);
-            add_arrivals_sjf();
-            continue;
+        if (!cur && !ready.isEmpty()) {
+            cur = ready.extractMin();
+            if (cur->first_response_time == -1)
+                cur->first_response_time = current_time;
+            if (cur->last_start_time != -1) {
+                cur->total_waiting_time += current_time - cur->last_start_time;
+                cur->last_start_time = -1;
+            }
+            cur->state = ProcState::RUNNING;
         }
 
-        add_arrivals_sjf();
+        if (cur) {
+            if (cur->current_burst_is_cpu()) {
+                int next_arrival = (idx < (int)processes.size()) ? processes[idx].arrival_time : INT_MAX;
+                int time_to_run = min(cur->remaining_time, next_arrival - current_time);
+                if (time_to_run <= 0) {
+                    current_time = next_arrival;
+                    add_arrivals();
+                    continue;
+                }
+                do_cpu_work(cur, time_to_run);
+                if (cur->remaining_time == 0) {
+                    bool alive = finish_cpu_burst(cur);
+                    if (!alive) cur = nullptr;
+                    else if (cur->state == ProcState::READY) {
+                        cur->last_start_time = current_time;
+                        ready.insert(cur);
+                        cur = nullptr;
+                    } else {
+                        blocked.push_back(cur);
+                        cur = nullptr;
+                    }
+                }
+            } else {
+                bool alive = complete_io_burst(cur);
+                if (!alive) cur = nullptr;
+                else if (cur->state == ProcState::READY) {
+                    cur->last_start_time = current_time;
+                    ready.insert(cur);
+                    cur = nullptr;
+                } else {
+                    blocked.push_back(cur);
+                    cur = nullptr;
+                }
+            }
+        } else {
+            if (!blocked.empty()) {
+                for (Process* p : blocked) {
+                    p->state = ProcState::READY;
+                    ready.insert(p);
+                }
+                blocked.clear();
+            } else if (idx < (int)processes.size()) {
+                current_time = processes[idx].arrival_time;
+                add_arrivals();
+            } else break;
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Priority Preemptive (lower number = higher priority)
+// ------------------------------------------------------------------
+void Scheduler::priority_preemptive(vector<Process>& processes) {
+    printf("=== PRIORITY PREEMPTIVE START ===\n");
+    current_time = 0;
+    int idx = 0;
+    vector<Process*> ready;
+    vector<Process*> blocked;
+    Process* cur = nullptr;
+
+    auto add_arrivals = [&]() {
+        while (idx < (int)processes.size() && processes[idx].arrival_time <= current_time) {
+            Process* p = &processes[idx];
+            p->state = ProcState::READY;
+            p->last_start_time = current_time;
+            ready.push_back(p);
+            idx++;
+        }
+    };
+    add_arrivals();
+
+    while (idx < (int)processes.size() || !ready.empty() || !blocked.empty() || cur) {
+        if (cur && !ready.empty()) {
+            int best_prio = INT_MAX;
+            for (Process* p : ready) if (p->priority < best_prio) best_prio = p->priority;
+            if (best_prio < cur->priority) {
+                cur->state = ProcState::READY;
+                ready.push_back(cur);
+                cur = nullptr;
+            }
+        }
+
+        if (!cur && !ready.empty()) {
+            auto it = min_element(ready.begin(), ready.end(),
+                [](Process* a, Process* b) { return a->priority < b->priority; });
+            cur = *it;
+            ready.erase(it);
+            if (cur->first_response_time == -1)
+                cur->first_response_time = current_time;
+            if (cur->last_start_time != -1) {
+                cur->total_waiting_time += current_time - cur->last_start_time;
+                cur->last_start_time = -1;
+            }
+            cur->state = ProcState::RUNNING;
+        }
+
+        if (cur) {
+            if (cur->current_burst_is_cpu()) {
+                int next_arrival = (idx < (int)processes.size()) ? processes[idx].arrival_time : INT_MAX;
+                int time_to_run = min(cur->remaining_time, next_arrival - current_time);
+                if (time_to_run <= 0) {
+                    current_time = next_arrival;
+                    add_arrivals();
+                    continue;
+                }
+                do_cpu_work(cur, time_to_run);
+                if (cur->remaining_time == 0) {
+                    bool alive = finish_cpu_burst(cur);
+                    if (!alive) cur = nullptr;
+                    else if (cur->state == ProcState::READY) {
+                        cur->last_start_time = current_time;
+                        ready.push_back(cur);
+                        cur = nullptr;
+                    } else {
+                        blocked.push_back(cur);
+                        cur = nullptr;
+                    }
+                }
+            } else {
+                bool alive = complete_io_burst(cur);
+                if (!alive) cur = nullptr;
+                else if (cur->state == ProcState::READY) {
+                    cur->last_start_time = current_time;
+                    ready.push_back(cur);
+                    cur = nullptr;
+                } else {
+                    blocked.push_back(cur);
+                    cur = nullptr;
+                }
+            }
+        } else {
+            if (!blocked.empty()) {
+                for (Process* p : blocked) {
+                    p->state = ProcState::READY;
+                    ready.push_back(p);
+                }
+                blocked.clear();
+            } else if (idx < (int)processes.size()) {
+                current_time = processes[idx].arrival_time;
+                add_arrivals();
+            } else break;
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Round Robin (preemptive) – FIXED: added I/O handling
+// ------------------------------------------------------------------
+void Scheduler::round_robin(vector<Process>& processes, int quantum) {
+    printf("=== ROUND ROBIN START (quantum=%d) ===\n", quantum);
+    current_time = 0;
+    int idx = 0;
+    Queue ready;
+    vector<Process*> blocked;
+    Process* cur = nullptr;
+    int remaining_quantum = 0;
+
+    auto add_arrivals = [&]() {
+        while (idx < (int)processes.size() && processes[idx].arrival_time <= current_time) {
+            Process* p = &processes[idx];
+            p->state = ProcState::READY;
+            p->last_start_time = current_time;
+            ready.enqueue(p);
+            idx++;
+        }
+    };
+    add_arrivals();
+
+    while (idx < (int)processes.size() || !ready.isEmpty() || !blocked.empty() || cur) {
+        if (!cur && !ready.isEmpty()) {
+            cur = ready.dequeue();
+            if (cur->first_response_time == -1)
+                cur->first_response_time = current_time;
+            if (cur->last_start_time != -1) {
+                cur->total_waiting_time += current_time - cur->last_start_time;
+                cur->last_start_time = -1;
+            }
+            cur->state = ProcState::RUNNING;
+            remaining_quantum = quantum;
+        }
+
+        if (cur) {
+            if (cur->current_burst_is_cpu()) {
+                int next_arrival = (idx < (int)processes.size()) ? processes[idx].arrival_time : INT_MAX;
+                int time_to_run = min({cur->remaining_time, remaining_quantum, next_arrival - current_time});
+                if (time_to_run <= 0) {
+                    current_time = next_arrival;
+                    add_arrivals();
+                    continue;
+                }
+                do_cpu_work(cur, time_to_run);
+                remaining_quantum -= time_to_run;
+
+                if (cur->remaining_time == 0) {
+                    bool alive = finish_cpu_burst(cur);
+                    if (!alive) cur = nullptr;
+                    else if (cur->state == ProcState::READY) {
+                        cur->last_start_time = current_time;
+                        ready.enqueue(cur);
+                        cur = nullptr;
+                    } else {
+                        blocked.push_back(cur);
+                        cur = nullptr;
+                    }
+                } else if (remaining_quantum == 0) {
+                    cur->state = ProcState::READY;
+                    cur->last_start_time = current_time;
+                    ready.enqueue(cur);
+                    cur = nullptr;
+                }
+            } else {
+                // I/O burst – execute immediately
+                bool alive = complete_io_burst(cur);
+                if (!alive) cur = nullptr;
+                else if (cur->state == ProcState::READY) {
+                    cur->last_start_time = current_time;
+                    ready.enqueue(cur);
+                    cur = nullptr;
+                } else {
+                    blocked.push_back(cur);
+                    cur = nullptr;
+                }
+            }
+        } else {
+            if (!blocked.empty()) {
+                for (Process* p : blocked) {
+                    p->state = ProcState::READY;
+                    ready.enqueue(p);
+                }
+                blocked.clear();
+            } else if (idx < (int)processes.size()) {
+                current_time = processes[idx].arrival_time;
+                add_arrivals();
+            } else break;
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Multilevel Queue (Q0: RR, Q1: FCFS) – FIXED: added I/O handling
+// ------------------------------------------------------------------
+void Scheduler::multilevel_queue(vector<Process>& processes, int quantum_rr) {
+    printf("=== MULTILEVEL QUEUE START (RR quantum=%d) ===\n", quantum_rr);
+    current_time = 0;
+    int idx = 0;
+    Queue q0, q1;
+    vector<Process*> blocked;
+    Process* cur = nullptr;
+    int remaining_quantum = 0;
+    int cur_queue = 0;
+
+    auto assign_queue = [](Process* p) -> int {
+        return (p->pid % 2 == 0) ? 0 : 1;
+    };
+
+    auto add_arrivals = [&]() {
+        while (idx < (int)processes.size() && processes[idx].arrival_time <= current_time) {
+            Process* p = &processes[idx];
+            p->state = ProcState::READY;
+            p->last_start_time = current_time;
+            int qid = assign_queue(p);
+            if (qid == 0) q0.enqueue(p);
+            else q1.enqueue(p);
+            idx++;
+        }
+    };
+    add_arrivals();
+
+    while (idx < (int)processes.size() || !q0.isEmpty() || !q1.isEmpty() || !blocked.empty() || cur) {
+        if (!cur) {
+            if (!q0.isEmpty()) {
+                cur = q0.dequeue();
+                cur_queue = 0;
+                remaining_quantum = quantum_rr;
+            } else if (!q1.isEmpty()) {
+                cur = q1.dequeue();
+                cur_queue = 1;
+                remaining_quantum = INT_MAX;
+            }
+            if (cur) {
+                if (cur->first_response_time == -1)
+                    cur->first_response_time = current_time;
+                if (cur->last_start_time != -1) {
+                    cur->total_waiting_time += current_time - cur->last_start_time;
+                    cur->last_start_time = -1;
+                }
+                cur->state = ProcState::RUNNING;
+            }
+        }
+
+        if (cur) {
+            if (cur->current_burst_is_cpu()) {
+                int next_arrival = (idx < (int)processes.size()) ? processes[idx].arrival_time : INT_MAX;
+                int time_to_run;
+                if (cur_queue == 0) {
+                    time_to_run = min({cur->remaining_time, remaining_quantum, next_arrival - current_time});
+                } else {
+                    time_to_run = min(cur->remaining_time, next_arrival - current_time);
+                }
+                if (time_to_run <= 0) {
+                    current_time = next_arrival;
+                    add_arrivals();
+                    continue;
+                }
+                do_cpu_work(cur, time_to_run);
+                if (cur_queue == 0) remaining_quantum -= time_to_run;
+
+                if (cur->remaining_time == 0) {
+                    bool alive = finish_cpu_burst(cur);
+                    if (!alive) cur = nullptr;
+                    else if (cur->state == ProcState::READY) {
+                        cur->last_start_time = current_time;
+                        int qid = assign_queue(cur);
+                        if (qid == 0) q0.enqueue(cur);
+                        else q1.enqueue(cur);
+                        cur = nullptr;
+                    } else {
+                        blocked.push_back(cur);
+                        cur = nullptr;
+                    }
+                } else if (cur_queue == 0 && remaining_quantum == 0) {
+                    cur->state = ProcState::READY;
+                    cur->last_start_time = current_time;
+                    q0.enqueue(cur);
+                    cur = nullptr;
+                }
+            } else {
+                // I/O burst – execute immediately
+                bool alive = complete_io_burst(cur);
+                if (!alive) cur = nullptr;
+                else if (cur->state == ProcState::READY) {
+                    cur->last_start_time = current_time;
+                    int qid = assign_queue(cur);
+                    if (qid == 0) q0.enqueue(cur);
+                    else q1.enqueue(cur);
+                    cur = nullptr;
+                } else {
+                    blocked.push_back(cur);
+                    cur = nullptr;
+                }
+            }
+        } else {
+            if (!blocked.empty()) {
+                for (Process* p : blocked) {
+                    p->state = ProcState::READY;
+                    int qid = assign_queue(p);
+                    if (qid == 0) q0.enqueue(p);
+                    else q1.enqueue(p);
+                }
+                blocked.clear();
+            } else if (idx < (int)processes.size()) {
+                current_time = processes[idx].arrival_time;
+                add_arrivals();
+            } else break;
+        }
     }
 }
